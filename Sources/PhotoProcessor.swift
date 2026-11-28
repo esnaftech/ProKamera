@@ -6,6 +6,7 @@ import UIKit
 struct ProcessingOptions {
     let style: Style
     let keepDNG: Bool
+    let keepOriginal: Bool
 }
 
 struct ProcessedResult {
@@ -26,6 +27,10 @@ final class PhotoProcessor {
                 do {
                     let (heif, preview, note) = try self.render(photo, options: options)
                     let dng = photo.isRAW && options.keepDNG ? photo.data : nil
+                    // Efektsiz orijinal ayrı bir fotoğraf olarak saklanır.
+                    if options.keepOriginal, !photo.isRAW {
+                        Library.savePhoto(photo.data, dng: nil) { _ in }
+                    }
                     Library.savePhoto(heif, dng: dng) { error in
                         if let error {
                             completion(.failure(error))
@@ -61,12 +66,14 @@ final class PhotoProcessor {
             }
         }
 
-        image = FrameRenderer.render(image, mask: mask, style: options.style, sharpen: photo.isRAW)
+        // RAW'da Apple keskinleştirmesi az olduğundan biraz eklenir.
+        image = FrameRenderer.render(image, mask: mask, style: options.style,
+                                     extraSharpness: photo.isRAW ? 0.25 : 0)
         image = image.settingProperties(metadata(from: photo.data))
 
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         guard let heif = context.heifRepresentation(of: image, format: .RGBA8, colorSpace: colorSpace,
-                                                    options: [quality: 0.95]) else {
+                                                    options: [quality: 0.97]) else {
             throw CameraError(message: "Fotoğraf kaydedilemedi.")
         }
 

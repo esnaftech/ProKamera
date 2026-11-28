@@ -4,7 +4,9 @@ import CoreImage.CIFilterBuiltins
 /// Renk profilleri. Bunlar ilgili makinelerin havasından esinlenen yaklaşık ayarlardır;
 /// üreticilerin gerçek renk bilimi değildir.
 enum Look: String, CaseIterable, Identifiable {
-    case natural, canon, nikon, lumix, compact, cinema, mono
+    case natural, canon, nikon, lumix, compact, cinema
+    case kodak, fuji, vintage, golden, night, pastel, bleach
+    case mono, noir
     var id: String { rawValue }
 
     var title: String {
@@ -15,7 +17,15 @@ enum Look: String, CaseIterable, Identifiable {
         case .lumix: return "Lumix GX"
         case .compact: return "G7X"
         case .cinema: return "Sinema"
+        case .kodak: return "Kodak tarzı"
+        case .fuji: return "Fuji tarzı"
+        case .vintage: return "Nostalji"
+        case .golden: return "Altın saat"
+        case .night: return "Gece"
+        case .pastel: return "Pastel"
+        case .bleach: return "Soluk aksiyon"
         case .mono: return "S/B"
+        case .noir: return "Kara film"
         }
     }
 
@@ -25,6 +35,9 @@ enum Look: String, CaseIterable, Identifiable {
         case .compact: return 0.08
         case .cinema: return 0.18
         case .mono: return 0.24
+        case .kodak: return 0.14
+        case .vintage: return 0.26
+        case .noir: return 0.30
         default: return 0
         }
     }
@@ -33,6 +46,7 @@ enum Look: String, CaseIterable, Identifiable {
         switch self {
         case .cinema: return 0.70
         case .lumix, .mono: return 0.50
+        case .vintage, .noir: return 0.90
         case .compact: return 0.35
         case .natural: return 0
         default: return 0.20
@@ -76,9 +90,48 @@ enum Look: String, CaseIterable, Identifiable {
             c = saturate(c, 0.92)
             c = lift(c, 0.025)
             c = tone(c, shadows: [-0.130, 0.035, 0.135], highlights: [0.130, 0.030, -0.130])
+        case .kodak:
+            // Sıcak sarılar, dolgun kırmızılar.
+            c = sCurve(c, 0.35)
+            c = saturate(c, 1.15)
+            c = lift(c, 0.020)
+            c = tone(c, shadows: [0.015, 0.005, -0.030], highlights: [0.090, 0.045, -0.085])
+        case .fuji:
+            // Serin yeşiller, yumuşak ışıklar.
+            c = gamma(c, 0.93)
+            c = sCurve(c, 0.28)
+            c = saturate(c, 1.08)
+            c = tone(c, shadows: [-0.035, 0.035, 0.030], highlights: [0.010, 0.025, -0.025])
+        case .vintage:
+            c = sCurve(c, 0.10)
+            c = saturate(c, 0.65)
+            c = lift(c, 0.120)
+            c = tone(c, shadows: [0.030, 0.005, 0.040], highlights: [0.100, 0.050, -0.100])
+        case .golden:
+            c = gamma(c, 0.90)
+            c = sCurve(c, 0.25)
+            c = saturate(c, 1.12)
+            c = tone(c, shadows: [0.050, 0.005, -0.040], highlights: [0.130, 0.055, -0.130])
+        case .night:
+            c = sCurve(c, 0.40)
+            c = saturate(c, 1.05)
+            c = tone(c, shadows: [-0.060, -0.010, 0.110], highlights: [0.030, -0.025, 0.060])
+        case .pastel:
+            c = gamma(c, 0.82)
+            c = saturate(c, 0.82)
+            c = lift(c, 0.100)
+            c = tone(c, shadows: [0.010, 0.010, 0.050], highlights: [0.050, -0.005, 0.015])
+        case .bleach:
+            c = sCurve(c, 0.75)
+            c = saturate(c, 0.45)
+            c = tone(c, shadows: [-0.020, 0.000, 0.025], highlights: [0.010, 0.005, -0.010])
         case .mono:
             let y = c.x * 0.30 + c.y * 0.60 + c.z * 0.10
             c = sCurve(SIMD3<Float>(repeating: y), 0.65)
+        case .noir:
+            let y = c.x * 0.45 + c.y * 0.50 + c.z * 0.05
+            c = gamma(SIMD3<Float>(repeating: y), 1.20)
+            c = sCurve(sCurve(c, 0.80), 0.40)
         }
         return c.clamped(lowerBound: SIMD3<Float>(repeating: 0), upperBound: SIMD3<Float>(repeating: 1))
     }
@@ -155,7 +208,7 @@ enum Look: String, CaseIterable, Identifiable {
     }
 
     /// Vinyet ve film greni; kırpmadan sonra uygulanmalı.
-    func applyFinish(to image: CIImage, grainShift: CGFloat = 0) -> CIImage {
+    func applyFinish(to image: CIImage, grain: Float, vignette: Float, grainShift: CGFloat = 0) -> CIImage {
         let extent = image.extent
         var result = image
 

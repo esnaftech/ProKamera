@@ -44,12 +44,63 @@ final class CameraModel: ObservableObject {
     @Published var manual = ManualSettings() {
         didSet { if manual != oldValue { engine.apply(manual) } }
     }
+    @Published var adjust: Adjustments = CameraModel.savedAdjustments() {
+        didSet {
+            if let data = try? JSONEncoder().encode(adjust) {
+                UserDefaults.standard.set(data, forKey: "adjust")
+            }
+            pushStyle()
+        }
+    }
+    @Published var effect: Effect = .off {
+        didSet { pushStyle() }
+    }
+    @Published var aspect: Aspect = Aspect(rawValue: UserDefaults.standard.string(forKey: "aspect") ?? "")
+        ?? .fourThree {
+        didSet {
+            UserDefaults.standard.set(aspect.rawValue, forKey: "aspect")
+            pushStyle()
+        }
+    }
+    @Published var bokeh: Bokeh = .soft {
+        didSet { pushStyle() }
+    }
+    @Published var backgroundDim: Float = 0 {
+        didSet { pushStyle() }
+    }
+    /// FOTO modunda da arka plan derinliği.
+    @Published var photoDepth = false {
+        didSet { pushStyle() }
+    }
+    @Published var timerSeconds = 0
+    @Published private(set) var countdown = 0
+    private var countdownID = 0
+    @Published var showGrid: Bool = UserDefaults.standard.bool(forKey: "grid") {
+        didSet { UserDefaults.standard.set(showGrid, forKey: "grid") }
+    }
+    @Published var keepOriginal: Bool = UserDefaults.standard.bool(forKey: "original") {
+        didSet { UserDefaults.standard.set(keepOriginal, forKey: "original") }
+    }
 
     var isRecording: Bool { recordingStart != nil }
-    var blursBackground: Bool { mode != .photo }
+    var blursBackground: Bool { mode != .photo || photoDepth }
 
     private var style: Style {
-        Style(look: look, aperture: aperture, crop: lens?.crop ?? 1, blurBackground: blursBackground)
+        Style(look: look, adjust: adjust, effect: effect, crop: lens?.crop ?? 1,
+              aspect: mode == .cinematic ? nil : aspect, blurBackground: blursBackground,
+              aperture: aperture, bokeh: bokeh, backgroundDim: backgroundDim)
+    }
+
+    private static func savedAdjustments() -> Adjustments {
+        guard let data = UserDefaults.standard.data(forKey: "adjust"),
+              let saved = try? JSONDecoder().decode(Adjustments.self, from: data) else {
+            return Adjustments()
+        }
+        return saved
+    }
+
+    func resetAdjustments() {
+        adjust = Adjustments()
     }
 
     private func pushStyle() {
@@ -79,6 +130,7 @@ final class CameraModel: ObservableObject {
     }
 
     func deactivate() {
+        cancelCountdown()
         engine.stop()
     }
 
@@ -118,6 +170,7 @@ final class CameraModel: ObservableObject {
 
     private func reconfigure() {
         guard started, let lens else { return }
+        cancelCountdown()
         isReady = false
         message = nil
         generation += 1
@@ -151,11 +204,40 @@ final class CameraModel: ObservableObject {
 
     func shutter() {
         guard isReady else { return }
+        if countdown > 0 {
+            cancelCountdown()
+        } else if timerSeconds > 0, !isRecording {
+            countdownID += 1
+            countdown = timerSeconds
+            tick(countdownID)
+        } else {
+            fire()
+        }
+    }
+
+    private func fire() {
         if mode == .cinematic {
             toggleRecording()
         } else {
             takePhoto()
         }
+    }
+
+    private func tick(_ id: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            guard id == self.countdownID else { return }
+            self.countdown -= 1
+            if self.countdown > 0 {
+                self.tick(id)
+            } else if self.isReady {
+                self.fire()
+            }
+        }
+    }
+
+    private func cancelCountdown() {
+        countdownID += 1
+        countdown = 0
     }
 
     private func takePhoto() {
@@ -165,7 +247,7 @@ final class CameraModel: ObservableObject {
         blink = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { self.blink = false }
 
-        let options = ProcessingOptions(style: style, keepDNG: keepDNG)
+        let options = ProcessingOptions(style: style, keepDNG: keepDNG, keepOriginal: keepOriginal)
         engine.capturePhoto(preferRAW: useRAW, flash: flash) { result in
             switch result {
             case .failure(let error):

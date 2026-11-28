@@ -20,7 +20,12 @@ Lens temizken, gün ışığında 1× fotoğraflar hâlâ bulanıksa donanım ar
 | **+DNG** | Ham dosyayı da fotoğrafın yanına kaydeder. |
 | **PORTRE** | Yapay zekâ ile özneyi ayırıp arka planı bulanıklaştırır. f değeri ayarlanır. |
 | **SİNEMATİK** | 1080p, 24 kare/sn video; bulanık arka plan ve renk profili kayda işlenir. |
-| **PRO** | Pozlama telafisi, elle ISO, enstantane, odak, beyaz ayarı. |
+| **PRO** | Pozlama telafisi, elle ISO, enstantane, odak, beyaz ayarı; orijinali de kaydetme. |
+| **Filtre** | 15 renk profili. |
+| **Efekt** | Sis filtresi, Rüya, Işık sızıntısı, Minyatür, Retro lens, Tarih damgası, Sinema bandı. |
+| **Ayar** | Efekt gücü, netlik, detay, kumlanma silme, pozlama, kontrast, doygunluk, sıcaklık, ışık/gölge, gren, köşe karartma. |
+| **Derinlik** | FOTO'da da arka plan bulanıklığı, diyafram, arka plan karartma, yumuşak ya da mercek tipi bulanıklık. |
+| Üst çubuk | Zamanlayıcı (3/10 sn), ızgara (#), en-boy oranı (4:3, 3:2, 16:9, 1:1). |
 
 Renk profili ve arka plan bulanıklığı vizörde canlı görünür; fotoğrafa ve videoya aynen işlenir.
 Profiller yaklaşık ayarlardır, markaların gerçek renk bilimi değildir.
