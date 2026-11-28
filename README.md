@@ -25,7 +25,10 @@ Lens temizken, gün ışığında 1× fotoğraflar hâlâ bulanıksa donanım ar
 | **Efekt** | Sis filtresi, Rüya, Işık sızıntısı, Minyatür, Retro lens, Tarih damgası, Sinema bandı. |
 | **Ayar** | Efekt gücü, netlik, detay, kumlanma silme, pozlama, kontrast, doygunluk, sıcaklık, ışık/gölge, gren, köşe karartma. |
 | **Derinlik** | FOTO'da da arka plan bulanıklığı, diyafram, arka plan karartma, yumuşak ya da mercek tipi bulanıklık. |
-| Üst çubuk | Zamanlayıcı (3/10 sn), ızgara (#), en-boy oranı (4:3, 3:2, 16:9, 1:1). |
+| **Preset** | Otomatik (sahneyi tanır), 11 hazır ayar, kendi ayarını kaydetme. |
+| Üst çubuk | Flaş, zamanlayıcı (3/10 sn), seçili preset, en-boy oranı, ayarlar (dişli). |
+| Ayarlar (dişli) | En net kareyi seçme (3 çekim), ızgara, RAW, orijinali saklama, elle kontroller. |
+| İnceleme | İki parmakla yakınlaştırma; basılı tutarak efektsiz orijinalle karşılaştırma. |
 
 Renk profili ve arka plan bulanıklığı vizörde canlı görünür; fotoğrafa ve videoya aynen işlenir.
 Profiller yaklaşık ayarlardır, markaların gerçek renk bilimi değildir.

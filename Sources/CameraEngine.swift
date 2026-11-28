@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreImage
 import UIKit
+import Vision
 
 enum CaptureMode: String, CaseIterable, Identifiable {
     case photo = "FOTO"
@@ -73,6 +74,28 @@ final class CameraEngine: NSObject {
     private var recorder: MovieRecorder?
     private var lastMask: CIImage?
     private var frameCount = 0
+    private var frameDevice: AVCaptureDevice?
+    private var sceneHandler: ((SceneKind) -> Void)?
+    private var pendingScene: SceneKind?
+    private var reportedScene: SceneKind?
+    private var snapshotRequest: ((CIImage) -> Void)?
+
+    func setSceneHandler(_ handler: @escaping (SceneKind) -> Void) {
+        frameQueue.async { self.sceneHandler = handler }
+    }
+
+    /// Sahne yeniden bildirilsin (ör. Otomatik mod yeniden seçildiğinde).
+    func resetScene() {
+        frameQueue.async {
+            self.pendingScene = nil
+            self.reportedScene = nil
+        }
+    }
+
+    /// Sıradaki ham karenin küçük bir kopyasını verir.
+    func snapshot(completion: @escaping (CIImage) -> Void) {
+        frameQueue.async { self.snapshotRequest = completion }
+    }
 
     func attach(previewLayer: AVCaptureVideoPreviewLayer) {
         queue.async { self.previewLayer = previewLayer }
@@ -146,7 +169,12 @@ final class CameraEngine: NSObject {
         }
         self.mode = mode
         isFront = position == .front
-        frameQueue.sync { self.lastMask = nil }
+        frameQueue.sync {
+            self.lastMask = nil
+            self.frameDevice = device
+            self.pendingScene = nil
+            self.reportedScene = nil
+        }
         try buildGraph(device: device, mode: mode)
 
         // Aşağısı, oturum yeni biçime geçtikten sonra ayarlanmalı.
@@ -326,9 +354,17 @@ final class CameraEngine: NSObject {
 
     // MARK: - Çekim
 
-    func capturePhoto(preferRAW: Bool, flash: AVCaptureDevice.FlashMode,
+    func capturePhoto(preferRAW: Bool, flash: AVCaptureDevice.FlashMode, focusWait: Int = 8,
                       completion: @escaping (Result<CapturedPhoto, Error>) -> Void) {
         queue.async {
+            // Net çekim: odak hâlâ hareket ediyorsa kısa süre bekle (en fazla ~0,6 sn).
+            if focusWait > 0, self.device?.isAdjustingFocus == true {
+                self.queue.asyncAfter(deadline: .now() + 0.08) {
+                    self.capturePhoto(preferRAW: preferRAW, flash: flash, focusWait: focusWait - 1,
+                                      completion: completion)
+                }
+                return
+            }
             guard self.session.isRunning, let output = self.photoOutput,
                   let connection = output.connection(with: .video) else {
                 completion(.failure(CameraError(message: "Kamera hazır değil.")))
@@ -408,6 +444,17 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
             let image = CIImage(cvPixelBuffer: pixels)
             let current = style
             frameCount += 1
+            if let request = snapshotRequest {
+                snapshotRequest = nil
+                let scale = 240 / max(image.extent.width, image.extent.height)
+                let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                if let cg = context.createCGImage(small, from: small.extent) {
+                    request(CIImage(cgImage: cg))
+                }
+            }
+            if frameCount % 20 == 0, recorder == nil {
+                analyze(image)
+            }
             if current.blurBackground {
                 // Özne ayırma pahalı: üç karede bir yenile.
                 if lastMask == nil || frameCount % 3 == 0 {
@@ -427,11 +474,56 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
                 shown = FrameRenderer.render(image, mask: lastMask, style: current, grainShift: shift)
             }
 
-            let scale = min(1, 1600 / max(shown.extent.width, shown.extent.height))
+            // Ekran çözünürlüğünün altına inme: vizör yumuşak görünmesin.
+            let scale = min(1, 2200 / max(shown.extent.width, shown.extent.height))
             let small = shown.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             guard let cg = context.createCGImage(small, from: small.extent) else { return }
             frameHandler?(UIImage(cgImage: cg), !current.blurBackground || lastMask != nil)
         }
+    }
+}
+
+// MARK: - Sahne tanıma
+
+extension CameraEngine {
+    /// Yalnızca frameQueue üzerinde çağrılır.
+    private func analyze(_ image: CIImage) {
+        guard let handler = sceneHandler else { return }
+        let scale = 480 / max(image.extent.width, image.extent.height)
+        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+
+        let average = small.applyingFilter("CIAreaAverage",
+                                           parameters: [kCIInputExtentKey: CIVector(cgRect: small.extent)])
+        var pixel = [UInt8](repeating: 0, count: 4)
+        context.render(average, toBitmap: &pixel, rowBytes: 4,
+                       bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                       format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        let brightness = (Double(pixel[0]) * 0.3 + Double(pixel[1]) * 0.6 + Double(pixel[2]) * 0.1) / 255
+        let iso = frameDevice?.iso ?? 0
+
+        let request = VNDetectFaceRectanglesRequest()
+        try? VNImageRequestHandler(ciImage: small).perform([request])
+        let hasFace = request.results?.contains {
+            $0.boundingBox.width * $0.boundingBox.height > 0.025
+        } ?? false
+
+        let scene: SceneKind
+        if brightness < 0.22 || iso > 900 {
+            scene = .night
+        } else if hasFace {
+            scene = .portrait
+        } else if brightness > 0.45, iso < 150 {
+            scene = .landscape
+        } else {
+            scene = .general
+        }
+
+        // Titremesin diye aynı sonuç art arda iki kez gelmeli.
+        if scene == pendingScene, scene != reportedScene {
+            reportedScene = scene
+            handler(scene)
+        }
+        pendingScene = scene
     }
 }
 

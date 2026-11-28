@@ -14,11 +14,29 @@ struct Adjustments: Equatable, Codable {
     var denoise: Float = 0
     var grain: Float = 0
     var vignette: Float = 0
+
+    /// Hiçbir işlem yapmayan ayar.
+    static var neutral: Adjustments {
+        Adjustments(intensity: 0, sharpness: 0, clarity: 0)
+    }
 }
 
-enum Effect: String, CaseIterable, Identifiable {
+enum Effect: String, CaseIterable, Identifiable, Codable {
     case off, mist, dream, leak, miniature, fringe, date, bars
     var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .off: return "circle.slash"
+        case .mist: return "cloud.fog.fill"
+        case .dream: return "sparkles"
+        case .leak: return "sun.max.fill"
+        case .miniature: return "building.2.fill"
+        case .fringe: return "camera.filters"
+        case .date: return "calendar"
+        case .bars: return "film"
+        }
+    }
 
     var title: String {
         switch self {
@@ -52,7 +70,7 @@ enum Aspect: String, CaseIterable, Identifiable {
     }
 }
 
-enum Bokeh: String, CaseIterable, Identifiable {
+enum Bokeh: String, CaseIterable, Identifiable, Codable {
     case soft = "Yumuşak"
     case lens = "Mercek"
     var id: String { rawValue }

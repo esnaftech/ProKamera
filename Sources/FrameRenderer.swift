@@ -26,7 +26,8 @@ enum FrameRenderer {
 
     /// `image` başlangıç noktası (0,0) olmalı. `restoreSize`: kırpmadan sonra eski boyuta büyüt (video için).
     static func render(_ image: CIImage, mask: CIImage?, style: Style,
-                       extraSharpness: Float = 0, restoreSize: Bool = false, grainShift: CGFloat = 0) -> CIImage {
+                       extraSharpness: Float = 0, restoreSize: Bool = false, grainShift: CGFloat = 0,
+                       highQuality: Bool = false) -> CIImage {
         let full = image.extent
         let longSide = max(full.width, full.height)
         let adjust = style.adjust
@@ -41,7 +42,7 @@ enum FrameRenderer {
         }
 
         if style.blurBackground, let mask {
-            result = depth(result, mask: mask, style: style)
+            result = depth(result, mask: mask, style: style, highQuality: highQuality)
         }
 
         result = tune(result, adjust)
@@ -67,14 +68,10 @@ enum FrameRenderer {
             result = filter.outputImage?.cropped(to: full) ?? result
         }
 
-        // Netlik: ince kenar keskinleştirme.
+        // Netlik: yalnızca kenarlarda keskinleştirme.
         let sharpness = adjust.sharpness + extraSharpness
         if sharpness > 0 {
-            let filter = CIFilter.sharpenLuminance()
-            filter.inputImage = result.clampedToExtent()
-            filter.sharpness = sharpness * 1.1
-            filter.radius = Float(max(1.2, longSide / 2200))
-            result = filter.outputImage?.cropped(to: full) ?? result
+            result = sharpen(result, amount: sharpness)
         }
 
         result = crop(result, style: style, restoreSize: restoreSize)
@@ -125,58 +122,134 @@ enum FrameRenderer {
 
     // MARK: - Derinlik
 
-    private static func depth(_ image: CIImage, mask: CIImage, style: Style) -> CIImage {
+    private static func depth(_ image: CIImage, mask: CIImage, style: Style, highQuality: Bool) -> CIImage {
         let extent = image.extent
         let longSide = max(extent.width, extent.height)
-        let fitted = mask.transformed(by: CGAffineTransform(scaleX: extent.width / mask.extent.width,
+        var fitted = mask.transformed(by: CGAffineTransform(scaleX: extent.width / mask.extent.width,
                                                             y: extent.height / mask.extent.height))
-        let radius = longSide * 0.045 / CGFloat(style.aperture)
-        var result: CIImage
 
-        switch style.bokeh {
-        case .soft:
-            // Vision maskesi yalnızca kırmızı kanalda gelir. Ters çevirip griye yay:
-            // beyaz = bulanık olacak yer.
-            let negative = CIVector(x: -1, y: 0, z: 0, w: 0)
-            let background = fitted
-                .applyingFilter("CIColorMatrix", parameters: [
-                    "inputRVector": negative,
-                    "inputGVector": negative,
-                    "inputBVector": negative,
-                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
-                    "inputBiasVector": CIVector(x: 1, y: 1, z: 1, w: 1)
-                ])
-                .clampedToExtent()
-                .applyingGaussianBlur(sigma: Double(longSide) * 0.0015)
-                .cropped(to: extent)
+        // Fotoğrafta maske kenarlarını (saç, parmak) asıl görüntüye göre inceltir.
+        if highQuality,
+           let refined = CIFilter(name: "CIEdgePreserveUpsampleFilter", parameters: [
+               kCIInputImageKey: image,
+               "inputSmallImage": mask,
+               "inputSpatialSigma": 3,
+               "inputLumaSigma": 0.15
+           ])?.outputImage {
+            fitted = refined.cropped(to: extent)
+        }
 
-            let filter = CIFilter.maskedVariableBlur()
-            filter.inputImage = image.clampedToExtent()
-            filter.mask = background
-            filter.radius = Float(radius)
-            result = filter.outputImage?.cropped(to: extent) ?? image
+        // Öznenin kenarı: bir tık daralt ve yumuşat, çevresinde net halka kalmasın.
+        let subjectMask = fitted
+            .clampedToExtent()
+            .applyingFilter("CIMorphologyMinimum", parameters: ["inputRadius": longSide * 0.0008])
+            .applyingGaussianBlur(sigma: Double(longSide) * 0.0009)
+            .cropped(to: extent)
 
-        case .lens:
-            // Yuvarlak ışık toplarıyla mercek bulanıklığı; hız için küçültülmüş görüntüde.
-            let scale = min(1, 1400 / longSide)
-            let filter = CIFilter.bokehBlur()
-            filter.inputImage = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale)).clampedToExtent()
-            filter.radius = Float(radius * scale)
-            filter.ringAmount = 0.3
-            filter.ringSize = 0.1
-            filter.softness = 0.8
-            let blurred = filter.outputImage?
-                .transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
-                .cropped(to: extent) ?? image
-            result = blend(subject: image, background: blurred, mask: fitted)
+        // Özneyi arka plandan "oyup" çıkar: bulanıklaşırken öznenin rengi etrafa taşmaz.
+        let removal = fitted
+            .clampedToExtent()
+            .applyingFilter("CIMorphologyMaximum", parameters: ["inputRadius": longSide * 0.002])
+            .cropped(to: extent)
+        let clear = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0)).cropped(to: extent)
+        let holed = blend(subject: clear, background: image, mask: removal)
+
+        let radius = longSide * 0.040 / CGFloat(style.aperture)
+        let far = blurred(holed, radius: radius, bokeh: style.bokeh, fill: image)
+        let near = blurred(holed, radius: radius * 0.35, bokeh: style.bokeh, fill: image)
+
+        // Kademeli derinlik: alt kenar (kameraya yakın zemin) az, uzak çok bulanık.
+        let gradient = CIFilter.smoothLinearGradient()
+        gradient.point0 = CGPoint(x: 0, y: extent.height * 0.02)
+        gradient.point1 = CGPoint(x: 0, y: extent.height * 0.45)
+        gradient.color0 = CIColor(red: 0, green: 0, blue: 0)
+        gradient.color1 = CIColor(red: 1, green: 1, blue: 1)
+        var background = far
+        if let ramp = gradient.outputImage?.cropped(to: extent) {
+            background = blend(subject: far, background: near, mask: ramp)
         }
 
         if style.backgroundDim > 0 {
-            let darker = result.applyingFilter("CIExposureAdjust",
-                                               parameters: ["inputEV": -style.backgroundDim * 2])
-            result = blend(subject: result, background: darker, mask: fitted)
+            background = background.applyingFilter("CIExposureAdjust",
+                                                   parameters: ["inputEV": -style.backgroundDim * 2])
         }
-        return result
+        return blend(subject: image, background: background, mask: subjectMask)
+    }
+
+    /// Delikli (saydam özneli) arka planı bulanıklaştırır ve renkleri yeniden normalleştirir.
+    private static func blurred(_ holed: CIImage, radius: CGFloat, bokeh: Bokeh, fill: CIImage) -> CIImage {
+        let extent = holed.extent
+        // Hız için küçültülmüş görüntüde çalışılır.
+        let scale = min(1, 1400 / max(extent.width, extent.height))
+        let small = holed.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let smallExtent = small.extent
+        let input = small.clampedToExtent()
+        let r = max(1, radius * scale)
+
+        var output: CIImage
+        switch bokeh {
+        case .soft:
+            output = input.applyingGaussianBlur(sigma: Double(r) * 0.55)
+        case .lens:
+            // Parlak noktalar yuvarlak ışık toplarına dönüşsün diye ışıkları öne çıkar.
+            output = input
+                .applyingFilter("CIGammaAdjust", parameters: ["inputPower": 1.6])
+                .applyingFilter("CIBokehBlur", parameters: [
+                    "inputRadius": r,
+                    "inputRingAmount": 0.3,
+                    "inputRingSize": 0.1,
+                    "inputSoftness": 0.8
+                ])
+                .applyingFilter("CIGammaAdjust", parameters: ["inputPower": 1.0 / 1.6])
+        }
+
+        let normalized = output.cropped(to: smallExtent)
+            .unpremultiplyingAlpha()
+            .settingAlphaOne(in: smallExtent)
+            .transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+        return normalized.composited(over: fill).cropped(to: extent)
+    }
+
+    // MARK: - Netlik
+
+    /// İki ölçekli keskinleştirme; düz alanlar (ten, gökyüzü) korunur, böylece kumlanma artmaz.
+    private static func sharpen(_ image: CIImage, amount: Float) -> CIImage {
+        let extent = image.extent
+        let longSide = max(extent.width, extent.height)
+
+        let fine = CIFilter.sharpenLuminance()
+        fine.inputImage = image.clampedToExtent()
+        fine.sharpness = amount * 1.5
+        fine.radius = Float(max(1.0, longSide / 2600))
+
+        let medium = CIFilter.unsharpMask()
+        medium.inputImage = fine.outputImage
+        medium.radius = Float(max(1.5, longSide * 0.0012))
+        medium.intensity = amount * 0.7
+
+        guard let sharp = medium.outputImage?.cropped(to: extent) else { return image }
+
+        let edges = image.clampedToExtent()
+            .applyingFilter("CIColorControls", parameters: ["inputSaturation": 0])
+            .applyingFilter("CIEdges", parameters: ["inputIntensity": 6])
+            .applyingGaussianBlur(sigma: Double(max(1, longSide * 0.0008)))
+            .applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 3, y: 0, z: 0, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputBiasVector": CIVector(x: 0.2, y: 0, z: 0, w: 1)
+            ])
+            .applyingFilter("CIColorClamp")
+            .cropped(to: extent)
+
+        return blend(subject: sharp, background: image, mask: edges)
+    }
+
+    private static func blend(subject: CIImage, background: CIImage, mask: CIImage) -> CIImage {
+        let filter = CIFilter.blendWithRedMask()
+        filter.inputImage = subject
+        filter.backgroundImage = background
+        filter.maskImage = mask
+        return filter.outputImage?.cropped(to: background.extent) ?? background
     }
 
     private static func blend(subject: CIImage, background: CIImage, mask: CIImage) -> CIImage {

@@ -11,6 +11,8 @@ struct ProcessingOptions {
 
 struct ProcessedResult {
     let preview: UIImage
+    /// Efektsiz hali: inceleme ekranında karşılaştırmak için.
+    let original: UIImage?
     let note: String?
 }
 
@@ -20,12 +22,16 @@ final class PhotoProcessor {
     private let colorSpace = CGColorSpace(name: CGColorSpace.displayP3)!
     private let context = CIContext(options: [.cacheIntermediates: false])
 
-    func process(_ photo: CapturedPhoto, options: ProcessingOptions,
+    /// Birden çok kare verilirse en net olanı işlenir.
+    func process(_ photos: [CapturedPhoto], options: ProcessingOptions,
                  completion: @escaping (Result<ProcessedResult, Error>) -> Void) {
         queue.async {
             autoreleasepool {
                 do {
-                    let (heif, preview, note) = try self.render(photo, options: options)
+                    guard let photo = self.sharpest(photos) else {
+                        throw CameraError(message: "Fotoğraf alınamadı.")
+                    }
+                    let (heif, preview, original, note) = try self.render(photo, options: options)
                     let dng = photo.isRAW && options.keepDNG ? photo.data : nil
                     // Efektsiz orijinal ayrı bir fotoğraf olarak saklanır.
                     if options.keepOriginal, !photo.isRAW {
@@ -35,7 +41,7 @@ final class PhotoProcessor {
                         if let error {
                             completion(.failure(error))
                         } else {
-                            completion(.success(ProcessedResult(preview: preview, note: note)))
+                            completion(.success(ProcessedResult(preview: preview, original: original, note: note)))
                         }
                     }
                 } catch {
@@ -45,7 +51,60 @@ final class PhotoProcessor {
         }
     }
 
-    private func render(_ photo: CapturedPhoto, options: ProcessingOptions) throws -> (Data, UIImage, String?) {
+    /// Filtre ve preset kartları için küçük örnek görüntüler.
+    func thumbnails(of sample: CIImage, styles: [String: Style],
+                    completion: @escaping ([String: UIImage]) -> Void) {
+        queue.async {
+            var result: [String: UIImage] = [:]
+            for (key, style) in styles {
+                autoreleasepool {
+                    let image = FrameRenderer.render(sample, mask: nil, style: style)
+                    if let cg = self.context.createCGImage(image, from: image.extent) {
+                        result[key] = UIImage(cgImage: cg)
+                    }
+                }
+            }
+            completion(result)
+        }
+    }
+
+    /// Kenar enerjisi en yüksek kare = en az titreyen / en iyi odaklanan kare.
+    private func sharpest(_ photos: [CapturedPhoto]) -> CapturedPhoto? {
+        guard photos.count > 1 else { return photos.first }
+        var best: CapturedPhoto?
+        var bestScore = -1
+        for photo in photos {
+            autoreleasepool {
+                let score = self.sharpnessScore(photo.data)
+                if score > bestScore {
+                    bestScore = score
+                    best = photo
+                }
+            }
+        }
+        return best
+    }
+
+    private func sharpnessScore(_ data: Data) -> Int {
+        guard let image = CIImage(data: data) else { return 0 }
+        let extent = image.extent
+        // Ortadaki yarıya bak.
+        let center = extent.insetBy(dx: extent.width / 4, dy: extent.height / 4)
+        let scale = min(1, 1600 / max(center.width, center.height))
+        let small = image.cropped(to: center)
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let edges = small.applyingFilter("CIEdges", parameters: ["inputIntensity": 4])
+        let average = edges.applyingFilter("CIAreaAverage",
+                                           parameters: [kCIInputExtentKey: CIVector(cgRect: small.extent)])
+        var pixel = [UInt8](repeating: 0, count: 4)
+        context.render(average, toBitmap: &pixel, rowBytes: 4,
+                       bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                       format: .RGBA8, colorSpace: colorSpace)
+        return Int(pixel[0]) + Int(pixel[1]) + Int(pixel[2])
+    }
+
+    private func render(_ photo: CapturedPhoto, options: ProcessingOptions) throws
+        -> (Data, UIImage, UIImage?, String?) {
         var image: CIImage
         if photo.isRAW {
             image = try developRAW(photo.data)
@@ -66,23 +125,43 @@ final class PhotoProcessor {
             }
         }
 
+        // Karşılaştırma için efektsiz, aynı kırpımlı kopya.
+        var neutral = Style()
+        neutral.adjust = Adjustments.neutral
+        neutral.crop = options.style.crop
+        neutral.aspect = options.style.aspect
+        let untouched = FrameRenderer.render(image, mask: nil, style: neutral)
+
         // RAW'da Apple keskinleştirmesi az olduğundan biraz eklenir.
         image = FrameRenderer.render(image, mask: mask, style: options.style,
-                                     extraSharpness: photo.isRAW ? 0.25 : 0)
+                                     extraSharpness: photo.isRAW ? 0.25 : 0, highQuality: true)
         image = image.settingProperties(metadata(from: photo.data))
 
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-        guard let heif = context.heifRepresentation(of: image, format: .RGBA8, colorSpace: colorSpace,
-                                                    options: [quality: 0.97]) else {
+        // 10 bit: gökyüzü ve ten geçişlerinde bantlanma olmaz.
+        var encoded = try? context.heif10Representation(of: image, colorSpace: colorSpace,
+                                                        options: [quality: 0.97])
+        if encoded == nil {
+            encoded = context.heifRepresentation(of: image, format: .RGBA8, colorSpace: colorSpace,
+                                                 options: [quality: 0.97])
+        }
+        guard let heif = encoded else {
             throw CameraError(message: "Fotoğraf kaydedilemedi.")
         }
 
-        let scale = min(1, 2400 / max(image.extent.width, image.extent.height))
-        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        guard let cg = context.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: colorSpace) else {
+        guard let preview = screenImage(image) else {
             throw CameraError(message: "Önizleme oluşturulamadı.")
         }
-        return (heif, UIImage(cgImage: cg), note)
+        return (heif, preview, screenImage(untouched), note)
+    }
+
+    /// Yakınlaştırınca da net görünsün diye yüksek çözünürlüklü inceleme görüntüsü.
+    private func screenImage(_ image: CIImage) -> UIImage? {
+        let scale = min(1, 4096 / max(image.extent.width, image.extent.height))
+        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cg = context.createCGImage(small, from: small.extent, format: .RGBA8,
+                                             colorSpace: colorSpace) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     /// Yumuşak bir RAW geliştirme: daha az keskinleştirme ve yerel ton eşleme.

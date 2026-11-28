@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import Photos
 import SwiftUI
 
@@ -8,6 +9,9 @@ final class CameraModel: ObservableObject {
     private let processor = PhotoProcessor()
     private var started = false
     private var generation = 0
+    private var countdownID = 0
+
+    // MARK: - Kamera durumu
 
     @Published private(set) var mode: CaptureMode = .photo
     @Published private(set) var position: AVCaptureDevice.Position = .back
@@ -20,9 +24,13 @@ final class CameraModel: ObservableObject {
     @Published private(set) var recordingStart: Date?
     @Published private(set) var pending = 0
     @Published private(set) var lastPhoto: UIImage?
+    @Published private(set) var lastOriginal: UIImage?
     @Published private(set) var message: String?
     @Published private(set) var permissionDenied = false
     @Published private(set) var blink = false
+    @Published private(set) var countdown = 0
+
+    // MARK: - Görünüm ayarları
 
     @Published var look: Look = Look(rawValue: UserDefaults.standard.string(forKey: "look") ?? "") ?? .natural {
         didSet {
@@ -30,37 +38,17 @@ final class CameraModel: ObservableObject {
             pushStyle()
         }
     }
-    // RAW isteğe bağlı: varsayılan olarak Apple'ın yüksek çözünürlüklü çekimi kullanılır.
-    @Published var useRAW: Bool = UserDefaults.standard.bool(forKey: "useRAW2") {
-        didSet { UserDefaults.standard.set(useRAW, forKey: "useRAW2") }
-    }
-    @Published var keepDNG: Bool = UserDefaults.standard.bool(forKey: "dng") {
-        didSet { UserDefaults.standard.set(keepDNG, forKey: "dng") }
-    }
-    @Published var flash: AVCaptureDevice.FlashMode = .off
-    @Published var aperture: Float = 2.0 {
-        didSet { pushStyle() }
-    }
-    @Published var manual = ManualSettings() {
-        didSet { if manual != oldValue { engine.apply(manual) } }
-    }
-    @Published var adjust: Adjustments = CameraModel.savedAdjustments() {
+    @Published var adjust: Adjustments = CameraModel.load(Adjustments.self, "adjust") ?? Adjustments() {
         didSet {
-            if let data = try? JSONEncoder().encode(adjust) {
-                UserDefaults.standard.set(data, forKey: "adjust")
-            }
+            CameraModel.save(adjust, "adjust")
             pushStyle()
         }
     }
     @Published var effect: Effect = .off {
         didSet { pushStyle() }
     }
-    @Published var aspect: Aspect = Aspect(rawValue: UserDefaults.standard.string(forKey: "aspect") ?? "")
-        ?? .fourThree {
-        didSet {
-            UserDefaults.standard.set(aspect.rawValue, forKey: "aspect")
-            pushStyle()
-        }
+    @Published var aperture: Float = 2.0 {
+        didSet { pushStyle() }
     }
     @Published var bokeh: Bokeh = .soft {
         didSet { pushStyle() }
@@ -72,18 +60,62 @@ final class CameraModel: ObservableObject {
     @Published var photoDepth = false {
         didSet { pushStyle() }
     }
+    @Published var aspect: Aspect = Aspect(rawValue: UserDefaults.standard.string(forKey: "aspect") ?? "")
+        ?? .fourThree {
+        didSet {
+            UserDefaults.standard.set(aspect.rawValue, forKey: "aspect")
+            pushStyle()
+        }
+    }
+
+    // MARK: - Presetler
+
+    @Published private(set) var activePresetID: String? =
+        UserDefaults.standard.string(forKey: "preset") ?? Preset.autoID {
+        didSet { UserDefaults.standard.set(activePresetID ?? "", forKey: "preset") }
+    }
+    @Published private(set) var customPresets: [Preset] = CameraModel.load([Preset].self, "custom") ?? [] {
+        didSet { CameraModel.save(customPresets, "custom") }
+    }
+    @Published private(set) var scene: SceneKind?
+    @Published private(set) var thumbnails: [String: UIImage] = [:]
+
+    // MARK: - Çekim seçenekleri
+
+    @Published var flash: AVCaptureDevice.FlashMode = .off
     @Published var timerSeconds = 0
-    @Published private(set) var countdown = 0
-    private var countdownID = 0
-    @Published var showGrid: Bool = UserDefaults.standard.bool(forKey: "grid") {
-        didSet { UserDefaults.standard.set(showGrid, forKey: "grid") }
+    @Published var manual = ManualSettings() {
+        didSet { if manual != oldValue { engine.apply(manual) } }
+    }
+    // RAW isteğe bağlı: varsayılan olarak Apple'ın yüksek çözünürlüklü çekimi kullanılır.
+    @Published var useRAW: Bool = UserDefaults.standard.bool(forKey: "useRAW2") {
+        didSet { UserDefaults.standard.set(useRAW, forKey: "useRAW2") }
+    }
+    @Published var keepDNG: Bool = UserDefaults.standard.bool(forKey: "dng") {
+        didSet { UserDefaults.standard.set(keepDNG, forKey: "dng") }
     }
     @Published var keepOriginal: Bool = UserDefaults.standard.bool(forKey: "original") {
         didSet { UserDefaults.standard.set(keepOriginal, forKey: "original") }
     }
+    /// Üç kare çekip en netini saklar.
+    @Published var bestShot: Bool = (UserDefaults.standard.object(forKey: "best") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(bestShot, forKey: "best") }
+    }
+    @Published var showGrid: Bool = UserDefaults.standard.bool(forKey: "grid") {
+        didSet { UserDefaults.standard.set(showGrid, forKey: "grid") }
+    }
 
     var isRecording: Bool { recordingStart != nil }
     var blursBackground: Bool { mode != .photo || photoDepth }
+    var allPresets: [Preset] { Preset.builtIn + customPresets }
+
+    var presetTitle: String {
+        if activePresetID == Preset.autoID {
+            if let scene { return "Otomatik · \(scene.title)" }
+            return "Otomatik"
+        }
+        return allPresets.first { $0.id == activePresetID }?.name ?? "Özel"
+    }
 
     private var style: Style {
         Style(look: look, adjust: adjust, effect: effect, crop: lens?.crop ?? 1,
@@ -91,20 +123,89 @@ final class CameraModel: ObservableObject {
               aperture: aperture, bokeh: bokeh, backgroundDim: backgroundDim)
     }
 
-    private static func savedAdjustments() -> Adjustments {
-        guard let data = UserDefaults.standard.data(forKey: "adjust"),
-              let saved = try? JSONDecoder().decode(Adjustments.self, from: data) else {
-            return Adjustments()
-        }
-        return saved
-    }
-
-    func resetAdjustments() {
-        adjust = Adjustments()
-    }
-
     private func pushStyle() {
         engine.setStyle(style)
+    }
+
+    private static func load<T: Decodable>(_ type: T.Type, _ key: String) -> T? {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    private static func save<T: Encodable>(_ value: T, _ key: String) {
+        if let data = try? JSONEncoder().encode(value) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    // MARK: - Preset işlemleri
+
+    func select(preset: Preset) {
+        activePresetID = preset.id
+        if preset.id == Preset.autoID {
+            scene = nil
+            apply(.crisp)
+            engine.resetScene()
+        } else {
+            apply(preset)
+        }
+    }
+
+    private func apply(_ preset: Preset) {
+        look = preset.look
+        adjust = preset.adjust
+        effect = preset.effect
+        photoDepth = preset.depth
+        aperture = preset.aperture
+        bokeh = preset.bokeh
+        backgroundDim = preset.dim
+    }
+
+    /// Kullanıcı elle bir şey değiştirdi: preset (ve otomatik mod) devreden çıkar.
+    func edited() {
+        if activePresetID != nil { activePresetID = nil }
+    }
+
+    func saveCurrentAsPreset() {
+        let number = customPresets.count + 1
+        let preset = Preset(id: UUID().uuidString, name: "Benim \(number)", icon: "star.fill",
+                            look: look, adjust: adjust, effect: effect, depth: photoDepth,
+                            aperture: aperture, bokeh: bokeh, dim: backgroundDim)
+        customPresets.append(preset)
+        activePresetID = preset.id
+        show("\(preset.name) kaydedildi. Silmek için karta uzun bas.")
+        refreshThumbnails()
+    }
+
+    func delete(preset: Preset) {
+        customPresets.removeAll { $0.id == preset.id }
+        if activePresetID == preset.id { activePresetID = nil }
+    }
+
+    private func sceneChanged(_ newScene: SceneKind) {
+        guard activePresetID == Preset.autoID, !isRecording, countdown == 0 else { return }
+        scene = newScene
+        apply(newScene.preset)
+    }
+
+    func refreshThumbnails() {
+        let presets = allPresets
+        engine.snapshot { sample in
+            var styles: [String: Style] = [:]
+            for look in Look.allCases {
+                var style = Style()
+                style.look = look
+                style.aspect = .square
+                styles["look-\(look.rawValue)"] = style
+            }
+            for preset in presets {
+                styles["preset-\(preset.id)"] = Style(look: preset.look, adjust: preset.adjust,
+                                                      effect: preset.effect, aspect: .square)
+            }
+            self.processor.thumbnails(of: sample, styles: styles) { images in
+                DispatchQueue.main.async { self.thumbnails = images }
+            }
+        }
     }
 
     // MARK: - Yaşam döngüsü
@@ -124,6 +225,12 @@ final class CameraModel: ObservableObject {
                 self.started = true
                 self.permissionDenied = false
                 PHPhotoLibrary.requestAuthorization(for: .addOnly) { _ in }
+                self.engine.setSceneHandler { scene in
+                    DispatchQueue.main.async { self.sceneChanged(scene) }
+                }
+                if let preset = self.allPresets.first(where: { $0.id == self.activePresetID }) {
+                    self.select(preset: preset)
+                }
                 self.reloadLenses()
             }
         }
@@ -241,20 +348,37 @@ final class CameraModel: ObservableObject {
     }
 
     private func takePhoto() {
-        // Bellek taşmasın diye aynı anda en fazla 3 fotoğraf işlenir.
-        guard pending < 3 else { return }
+        // Bellek taşmasın diye aynı anda en fazla 2 çekim işlenir.
+        guard pending < 2 else { return }
         pending += 1
         blink = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { self.blink = false }
 
         let options = ProcessingOptions(style: style, keepDNG: keepDNG, keepOriginal: keepOriginal)
-        engine.capturePhoto(preferRAW: useRAW, flash: flash) { result in
+        // Flaşla üç kare çekilmez.
+        let count = bestShot && flash == .off ? 3 : 1
+        capture(remaining: count, collected: [], preferRAW: useRAW, flash: flash, options: options)
+    }
+
+    private func capture(remaining: Int, collected: [CapturedPhoto], preferRAW: Bool,
+                         flash: AVCaptureDevice.FlashMode, options: ProcessingOptions) {
+        engine.capturePhoto(preferRAW: preferRAW, flash: flash) { result in
+            var photos = collected
             switch result {
-            case .failure(let error):
-                self.finishPhoto(.failure(error))
             case .success(let photo):
-                self.processor.process(photo, options: options) { self.finishPhoto($0) }
+                photos.append(photo)
+                if remaining > 1 {
+                    self.capture(remaining: remaining - 1, collected: photos, preferRAW: preferRAW,
+                                 flash: flash, options: options)
+                    return
+                }
+            case .failure(let error):
+                if photos.isEmpty {
+                    self.finishPhoto(.failure(error))
+                    return
+                }
             }
+            self.processor.process(photos, options: options) { self.finishPhoto($0) }
         }
     }
 
@@ -264,6 +388,7 @@ final class CameraModel: ObservableObject {
             switch result {
             case .success(let processed):
                 self.lastPhoto = processed.preview
+                self.lastOriginal = processed.original
                 if let note = processed.note { self.show(note) }
             case .failure(let error):
                 self.message = "Hata: \(error.localizedDescription)"
