@@ -1,0 +1,35 @@
+workflows:
+  prokamera-ipa:
+    name: ProKamera IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate Xcode project
+        script: xcodegen generate
+      - name: Build unsigned app
+        script: |
+          xcodebuild -project ProKamera.xcodeproj \
+            -scheme ProKamera \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package IPA
+        script: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/ProKamera.app Payload/
+          zip -qr ProKamera.ipa Payload
+    artifacts:
+      - ProKamera.ipa

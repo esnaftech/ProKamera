@@ -1,0 +1,30 @@
+name: ProKamera
+options:
+  bundleIdPrefix: com.prokamera
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  ProKamera:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: ProKamera
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSCameraUsageDescription: Fotoğraf ve video çekmek için kamera gerekli.
+        NSMicrophoneUsageDescription: Sinematik videoda ses kaydetmek için mikrofon gerekli.
+        NSPhotoLibraryAddUsageDescription: Çekimleri Fotoğraflar'a kaydetmek için izin gerekli.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.prokamera.app
+        TARGETED_DEVICE_FAMILY: "1"
