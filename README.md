@@ -15,16 +15,18 @@ Lens temizken, gün ışığında 1× fotoğraflar hâlâ bulanıksa donanım ar
 
 | Mod | Ne yapar |
 |---|---|
-| **FOTO** + RAW | Bayer RAW (yaklaşık 12 MP) çeker, az keskinleştirmeyle geliştirir. Gün ışığında en doğal sonuç. |
-| **FOTO**, RAW kapalı | Apple'ın işlemesiyle en yüksek çözünürlük + renk profili. **Loş ışıkta bunu kullan** (RAW karanlıkta grenli olur). |
+| **FOTO** | Apple'ın işlemesiyle en yüksek çözünürlük + renk profili (varsayılan). |
+| **FOTO** + RAW | Bayer RAW (yaklaşık 12 MP). İsteğe bağlı; gün ışığı için. |
 | **+DNG** | Ham dosyayı da fotoğrafın yanına kaydeder. |
-| **PORTRE** | Derinlik verisiyle arka plan bulanıklığı; derinlik yoksa (ör. 4×) özne ayırma. f değeri ayarlanır. |
-| **SİNEMATİK** | Apple'ın sinematik video API'si, 30 fps. Dokun: özneyi takip et. Uzun bas: odağı sabitle. |
+| **PORTRE** | Yapay zekâ ile özneyi ayırıp arka planı bulanıklaştırır. f değeri ayarlanır. |
+| **SİNEMATİK** | 1080p, 24 kare/sn video; bulanık arka plan ve renk profili kayda işlenir. |
 | **PRO** | Pozlama telafisi, elle ISO, enstantane, odak, beyaz ayarı. |
 
-Renk profilleri (Doğal, Canon tarzı, Nikon tarzı, Lumix GX, G7X, Sinema, S/B) fotoğraf ve portreye
-**çekimden sonra** uygulanır; vizör ham görüntüyü gösterir. Profiller yaklaşık ayarlardır, markaların
-gerçek renk bilimi değildir. Videoya renk profili uygulanmaz.
+Renk profili ve arka plan bulanıklığı vizörde canlı görünür; fotoğrafa ve videoya aynen işlenir.
+Profiller yaklaşık ayarlardır, markaların gerçek renk bilimi değildir.
+
+Sinematik mod Apple'ın Sinematik modu değildir: odak sonradan değiştirilemez ve özne kenarları
+(saç, parmak) yer yer hatalı ayrılabilir.
 
 Telefon sensörü büyük sensörlü bir makineye dönüşmez: optik alan derinliği ve karanlık performansı
 fiziksel sınırdır. Uygulama aşırı işlenmiş görünümü azaltır.

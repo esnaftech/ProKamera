@@ -1,4 +1,6 @@
 import AVFoundation
+import CoreImage
+import UIKit
 
 enum CaptureMode: String, CaseIterable, Identifiable {
     case photo = "FOTO"
@@ -11,8 +13,6 @@ enum CaptureMode: String, CaseIterable, Identifiable {
 struct Lens: Identifiable, Equatable {
     let label: String
     let deviceType: AVCaptureDevice.DeviceType
-    /// Donanıma verilen zoom (Bayer RAW için 1 kalmalı).
-    var deviceZoom: CGFloat = 1
     /// Çekimden sonra ortadan kırpma oranı.
     var crop: CGFloat = 1
     var id: String { label }
@@ -20,12 +20,9 @@ struct Lens: Identifiable, Equatable {
 
 struct CameraInfo {
     var hasBayerRAW = false
-    var hasDepth = false
     var hasFlash = false
     var evRange: ClosedRange<Float> = -2...2
     var isoRange: ClosedRange<Float> = 50...3200
-    var apertureRange: ClosedRange<Float>?
-    var aperture: Float = 2.8
 }
 
 struct ManualSettings: Equatable {
@@ -52,31 +49,55 @@ struct CameraError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-/// AVFoundation ile ilgili her şey. Tüm durum `queue` üzerinde yaşar.
+/// AVFoundation ile ilgili her şey. Oturum `queue`, kareler `frameQueue` üzerinde yaşar.
 final class CameraEngine: NSObject {
     let session = AVCaptureSession()
 
     private let queue = DispatchQueue(label: "prokamera.session")
     private var device: AVCaptureDevice?
-    private var videoInput: AVCaptureDeviceInput?
     private var photoOutput: AVCapturePhotoOutput?
-    private var movieOutput: AVCaptureMovieFileOutput?
+    private var videoDataOutput: AVCaptureVideoDataOutput?
+    private var audioOutput: AVCaptureAudioDataOutput?
     private var rotation: AVCaptureDevice.RotationCoordinator?
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private var previewAngle: CGFloat = 90
+    private var isFront = false
     private var mode: CaptureMode = .photo
     private var inFlight: [Int64: PhotoCaptureDelegate] = [:]
-    private var recordingFinished: ((URL, Error?) -> Void)?
+
+    // Yalnızca frameQueue
+    private let frameQueue = DispatchQueue(label: "prokamera.frames", qos: .userInteractive)
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    private var style = Style()
+    private var frameHandler: ((UIImage, Bool) -> Void)?
+    private var recorder: MovieRecorder?
+    private var lastMask: CIImage?
+    private var frameCount = 0
+
+    func attach(previewLayer: AVCaptureVideoPreviewLayer) {
+        queue.async { self.previewLayer = previewLayer }
+    }
+
+    /// `handler`: işlenmiş kare ve (bulanıklık açıksa) öznenin bulunup bulunmadığı.
+    func setFrameHandler(_ handler: @escaping (UIImage, Bool) -> Void) {
+        frameQueue.async { self.frameHandler = handler }
+    }
+
+    func setStyle(_ newStyle: Style) {
+        frameQueue.async {
+            if !newStyle.blurBackground { self.lastMask = nil }
+            self.style = newStyle
+        }
+    }
 
     // MARK: - Lensler
 
-    static func lenses(mode: CaptureMode, position: AVCaptureDevice.Position) -> [Lens] {
+    static func lenses(position: AVCaptureDevice.Position, mode: CaptureMode) -> [Lens] {
         func exists(_ type: AVCaptureDevice.DeviceType) -> Bool {
             AVCaptureDevice.default(type, for: .video, position: position) != nil
         }
 
         if position == .front {
-            if mode != .photo, exists(.builtInTrueDepthCamera) {
-                return [Lens(label: "1", deviceType: .builtInTrueDepthCamera)]
-            }
             return [Lens(label: "1", deviceType: .builtInWideAngleCamera)]
         }
 
@@ -87,39 +108,21 @@ final class CameraEngine: NSObject {
             let factors = triple.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
             if factors.count == 2, factors[0] > 0 { tele = factors[1] / factors[0] }
         }
-        func name(_ value: CGFloat) -> String { String(Int(value.rounded())) }
 
-        switch mode {
-        case .photo:
-            var list: [Lens] = []
-            if exists(.builtInUltraWideCamera) {
-                list.append(Lens(label: "0.5", deviceType: .builtInUltraWideCamera))
-            }
-            list.append(Lens(label: "1", deviceType: .builtInWideAngleCamera))
-            list.append(Lens(label: "2", deviceType: .builtInWideAngleCamera, crop: 2))
-            if let tele {
-                list.append(Lens(label: name(tele), deviceType: .builtInTelephotoCamera))
-                list.append(Lens(label: name(tele * 2), deviceType: .builtInTelephotoCamera, crop: 2))
-            }
-            return list
-
-        case .portrait:
-            var list: [Lens] = []
-            if let dual = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) {
-                let wide = CGFloat(dual.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2)
-                list.append(Lens(label: "1", deviceType: .builtInDualWideCamera, deviceZoom: wide))
-                list.append(Lens(label: "2", deviceType: .builtInDualWideCamera, deviceZoom: wide, crop: 2))
-            } else {
-                list.append(Lens(label: "1", deviceType: .builtInWideAngleCamera))
-            }
-            if let tele {
-                list.append(Lens(label: name(tele), deviceType: .builtInTelephotoCamera))
-            }
-            return list
-
-        case .cinematic:
-            return [Lens(label: "1", deviceType: .builtInDualWideCamera, deviceZoom: 2)]
+        var list: [Lens] = []
+        if mode == .photo, exists(.builtInUltraWideCamera) {
+            list.append(Lens(label: "0.5", deviceType: .builtInUltraWideCamera))
         }
+        list.append(Lens(label: "1", deviceType: .builtInWideAngleCamera))
+        list.append(Lens(label: "2", deviceType: .builtInWideAngleCamera, crop: 2))
+        if let tele {
+            list.append(Lens(label: String(Int(tele.rounded())), deviceType: .builtInTelephotoCamera))
+            if mode == .photo {
+                list.append(Lens(label: String(Int((tele * 2).rounded())),
+                                 deviceType: .builtInTelephotoCamera, crop: 2))
+            }
+        }
+        return list
     }
 
     // MARK: - Kurulum
@@ -142,18 +145,27 @@ final class CameraEngine: NSObject {
             throw CameraError(message: "Bu kamera bu telefonda bulunamadı.")
         }
         self.mode = mode
+        isFront = position == .front
+        frameQueue.sync { self.lastMask = nil }
         try buildGraph(device: device, mode: mode)
 
         // Aşağısı, oturum yeni biçime geçtikten sonra ayarlanmalı.
         var info = CameraInfo()
+        let format = device.activeFormat
+
         try device.lockForConfiguration()
-        let zoom = min(max(lens.deviceZoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
-        device.videoZoomFactor = zoom
+        device.videoZoomFactor = max(1, device.minAvailableVideoZoomFactor)
+        // Sinema akıcılığı: 24 kare/sn.
+        if mode == .cinematic,
+           format.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 24 && $0.maxFrameRate >= 24 }) {
+            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 24)
+            device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 24)
+        }
         device.unlockForConfiguration()
 
         if let output = photoOutput {
             if mode == .photo,
-               let largest = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
+               let largest = format.supportedMaxPhotoDimensions.max(by: {
                    Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height)
                }) {
                 output.maxPhotoDimensions = largest
@@ -161,30 +173,27 @@ final class CameraEngine: NSObject {
             info.hasBayerRAW = output.availableRawPhotoPixelFormatTypes.contains {
                 AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
             }
-            info.hasDepth = output.isDepthDataDeliveryEnabled
             info.hasFlash = output.supportedFlashModes.contains(.on)
         }
 
         let evLow = max(device.minExposureTargetBias, -3)
         let evHigh = min(device.maxExposureTargetBias, 3)
         if evLow < evHigh { info.evRange = evLow...evHigh }
-        let format = device.activeFormat
         if format.minISO < format.maxISO { info.isoRange = format.minISO...format.maxISO }
 
-        switch mode {
-        case .portrait:
-            info.apertureRange = 1.4...8
-            info.aperture = 2.2
-        case .cinematic:
-            if format.minSimulatedAperture > 0, format.minSimulatedAperture < format.maxSimulatedAperture {
-                info.apertureRange = format.minSimulatedAperture...format.maxSimulatedAperture
-                info.aperture = format.defaultSimulatedAperture
+        // Canlı vizör, sistem vizörüyle aynı yöne baksın.
+        previewAngle = previewLayer?.connection?.videoRotationAngle ?? 90
+        if let connection = videoDataOutput?.connection(with: .video) {
+            if connection.isVideoRotationAngleSupported(previewAngle) {
+                connection.videoRotationAngle = previewAngle
             }
-        case .photo:
-            break
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = isFront
+            }
         }
 
-        rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+        rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
         return info
     }
 
@@ -195,67 +204,49 @@ final class CameraEngine: NSObject {
         session.inputs.forEach { session.removeInput($0) }
         session.outputs.forEach { session.removeOutput($0) }
         self.device = nil
-        videoInput = nil
         photoOutput = nil
-        movieOutput = nil
+        videoDataOutput = nil
+        audioOutput = nil
 
-        session.sessionPreset = mode == .cinematic ? .high : .photo
+        let preset: AVCaptureSession.Preset = mode == .cinematic ? .hd1920x1080 : .photo
 
         let input = try AVCaptureDeviceInput(device: device)
         guard session.canAddInput(input) else { throw CameraError(message: "Kamera açılamadı.") }
         session.addInput(input)
+        guard session.canSetSessionPreset(preset) else {
+            throw CameraError(message: "Bu kamera istenen çözünürlüğü desteklemiyor.")
+        }
+        session.sessionPreset = preset
         self.device = device
-        videoInput = input
+
+        let frames = AVCaptureVideoDataOutput()
+        frames.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        frames.alwaysDiscardsLateVideoFrames = true
+        frames.setSampleBufferDelegate(self, queue: frameQueue)
 
         if mode == .cinematic {
-            try addCinematicOutputs(device: device, input: input)
+            if let mic = AVCaptureDevice.default(for: .audio),
+               let audioInput = try? AVCaptureDeviceInput(device: mic),
+               session.canAddInput(audioInput) {
+                session.addInput(audioInput)
+                let audio = AVCaptureAudioDataOutput()
+                if session.canAddOutput(audio) {
+                    audio.setSampleBufferDelegate(self, queue: frameQueue)
+                    session.addOutput(audio)
+                    audioOutput = audio
+                }
+            }
         } else {
             let output = AVCapturePhotoOutput()
             guard session.canAddOutput(output) else { throw CameraError(message: "Fotoğraf çıkışı açılamadı.") }
             session.addOutput(output)
             output.maxPhotoQualityPrioritization = .quality
-            if mode == .portrait, output.isDepthDataDeliverySupported {
-                output.isDepthDataDeliveryEnabled = true
-                if output.isPortraitEffectsMatteDeliverySupported {
-                    output.isPortraitEffectsMatteDeliveryEnabled = true
-                }
-            }
             photoOutput = output
         }
-    }
 
-    private func addCinematicOutputs(device: AVCaptureDevice, input: AVCaptureDeviceInput) throws {
-        let formats = device.formats.filter { $0.isCinematicVideoCaptureSupported }
-        let uhd = formats.first {
-            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width == 3840
-        }
-        guard let format = uhd ?? formats.last else {
-            throw CameraError(message: "Bu kamera sinematik çekimi desteklemiyor.")
-        }
-        try device.lockForConfiguration()
-        device.activeFormat = format
-        device.unlockForConfiguration()
-
-        if let mic = AVCaptureDevice.default(for: .audio),
-           let audio = try? AVCaptureDeviceInput(device: mic),
-           session.canAddInput(audio) {
-            session.addInput(audio)
-        }
-
-        let output = AVCaptureMovieFileOutput()
-        guard session.canAddOutput(output) else { throw CameraError(message: "Video çıkışı açılamadı.") }
-        session.addOutput(output)
-
-        guard input.isCinematicVideoCaptureSupported else {
-            throw CameraError(message: "Sinematik çekim etkinleştirilemedi.")
-        }
-        input.isCinematicVideoCaptureEnabled = true
-        input.simulatedAperture = format.defaultSimulatedAperture
-
-        if let connection = output.connection(with: .video), connection.isVideoStabilizationSupported {
-            connection.preferredVideoStabilizationMode = .cinematicExtended
-        }
-        movieOutput = output
+        guard session.canAddOutput(frames) else { throw CameraError(message: "Canlı vizör açılamadı.") }
+        session.addOutput(frames)
+        videoDataOutput = frames
     }
 
     func resume() {
@@ -265,22 +256,13 @@ final class CameraEngine: NSObject {
     }
 
     func stop() {
+        stopRecording()
         queue.async {
-            if self.movieOutput?.isRecording == true { self.movieOutput?.stopRecording() }
             if self.session.isRunning { self.session.stopRunning() }
         }
     }
 
     // MARK: - Ayarlar
-
-    func setAperture(_ value: Float) {
-        queue.async {
-            guard self.mode == .cinematic, let input = self.videoInput,
-                  self.movieOutput?.isRecording != true else { return }
-            let format = input.device.activeFormat
-            input.simulatedAperture = min(max(value, format.minSimulatedAperture), format.maxSimulatedAperture)
-        }
-    }
 
     func apply(_ settings: ManualSettings) {
         queue.async {
@@ -290,9 +272,6 @@ final class CameraEngine: NSObject {
 
             let bias = min(max(settings.ev, device.minExposureTargetBias), device.maxExposureTargetBias)
             device.setExposureTargetBias(bias, completionHandler: nil)
-
-            // Sinematik modda yalnızca pozlama telafisi: odağı sistem yönetir.
-            guard self.mode != .cinematic else { return }
 
             if settings.manualExposure, device.isExposureModeSupported(.custom) {
                 var duration = CMTime(value: 1, timescale: settings.shutterDenominator)
@@ -331,15 +310,6 @@ final class CameraEngine: NSObject {
             guard let device = self.device, (try? device.lockForConfiguration()) != nil else { return }
             defer { device.unlockForConfiguration() }
 
-            if self.mode == .cinematic {
-                if lock {
-                    device.setCinematicVideoFixedFocus(at: point, focusMode: .strong)
-                } else {
-                    device.setCinematicVideoTrackingFocus(at: point, focusMode: .strong)
-                }
-                return
-            }
-
             if !manual.manualFocus, device.isFocusPointOfInterestSupported {
                 device.focusPointOfInterest = point
                 let wanted: AVCaptureDevice.FocusMode = lock ? .autoFocus : .continuousAutoFocus
@@ -356,22 +326,18 @@ final class CameraEngine: NSObject {
 
     // MARK: - Çekim
 
-    private func applyRotation(to output: AVCaptureOutput) {
-        guard let angle = rotation?.videoRotationAngleForHorizonLevelCapture,
-              let connection = output.connection(with: .video),
-              connection.isVideoRotationAngleSupported(angle) else { return }
-        connection.videoRotationAngle = angle
-    }
-
     func capturePhoto(preferRAW: Bool, flash: AVCaptureDevice.FlashMode,
                       completion: @escaping (Result<CapturedPhoto, Error>) -> Void) {
         queue.async {
             guard self.session.isRunning, let output = self.photoOutput,
-                  output.connection(with: .video) != nil else {
+                  let connection = output.connection(with: .video) else {
                 completion(.failure(CameraError(message: "Kamera hazır değil.")))
                 return
             }
-            self.applyRotation(to: output)
+            if let angle = self.rotation?.videoRotationAngleForHorizonLevelCapture,
+               connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
 
             let bayer = output.availableRawPhotoPixelFormatTypes.first {
                 AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
@@ -389,10 +355,6 @@ final class CameraEngine: NSObject {
                 }
                 settings.photoQualityPrioritization = .quality
                 if self.mode == .photo { settings.maxPhotoDimensions = output.maxPhotoDimensions }
-                if output.isDepthDataDeliveryEnabled {
-                    settings.isDepthDataDeliveryEnabled = true
-                    settings.isPortraitEffectsMatteDeliveryEnabled = output.isPortraitEffectsMatteDeliveryEnabled
-                }
             }
             if output.supportedFlashModes.contains(flash) { settings.flashMode = flash }
 
@@ -406,37 +368,69 @@ final class CameraEngine: NSObject {
         }
     }
 
-    func startRecording(completion: @escaping (URL, Error?) -> Void) {
+    func startRecording(completion: @escaping (Result<URL, Error>) -> Void) {
         queue.async {
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("sinematik-\(UUID().uuidString).mov")
-            guard self.session.isRunning, let output = self.movieOutput, !output.isRecording,
-                  output.connection(with: .video) != nil else {
-                completion(url, CameraError(message: "Video kaydı başlatılamadı."))
+            guard self.session.isRunning, self.mode == .cinematic else {
+                completion(.failure(CameraError(message: "Video kaydı başlatılamadı.")))
                 return
             }
-            self.applyRotation(to: output)
-            self.recordingFinished = completion
-            output.startRecording(to: url, recordingDelegate: self)
+            // Telefon yan tutuluyorsa videoya döndürme bilgisi yaz.
+            let captureAngle = self.rotation?.videoRotationAngleForHorizonLevelCapture ?? self.previewAngle
+            var delta = (captureAngle - self.previewAngle) * .pi / 180
+            if self.isFront { delta = -delta }
+            let audio = self.audioOutput?.recommendedAudioSettingsForAssetWriter(writingTo: .mov) as? [String: Any]
+            let transform = CGAffineTransform(rotationAngle: delta)
+            self.frameQueue.async {
+                self.recorder = MovieRecorder(transform: transform, audioSettings: audio, completion: completion)
+            }
         }
     }
 
     func stopRecording() {
-        queue.async { self.movieOutput?.stopRecording() }
+        queue.async {
+            self.frameQueue.async {
+                self.recorder?.finish()
+                self.recorder = nil
+            }
+        }
     }
 }
 
-extension CameraEngine: AVCaptureFileOutputRecordingDelegate {
-    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL,
-                    from connections: [AVCaptureConnection], error: Error?) {
-        // Bazı hatalarda (ör. depolama doldu) dosya yine de kullanılabilir.
-        var failure = error
-        if let error, (error as NSError).userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true {
-            failure = nil
+extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        if output is AVCaptureAudioDataOutput {
+            recorder?.appendAudio(sampleBuffer)
+            return
         }
-        queue.async {
-            self.recordingFinished?(outputFileURL, failure)
-            self.recordingFinished = nil
+        guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        autoreleasepool {
+            let image = CIImage(cvPixelBuffer: pixels)
+            let current = style
+            frameCount += 1
+            if current.blurBackground {
+                // Özne ayırma pahalı: üç karede bir yenile.
+                if lastMask == nil || frameCount % 3 == 0 {
+                    lastMask = FrameRenderer.subjectMask(in: image)
+                }
+            }
+            let shift = CGFloat((frameCount * 97) % 511)
+
+            let shown: CIImage
+            if let recorder {
+                let rendered = FrameRenderer.render(image, mask: lastMask, style: current,
+                                                    restoreSize: true, grainShift: shift)
+                recorder.appendVideo(rendered, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+                                     context: context)
+                shown = rendered
+            } else {
+                shown = FrameRenderer.render(image, mask: lastMask, style: current, grainShift: shift)
+            }
+
+            let scale = min(1, 1600 / max(shown.extent.width, shown.extent.height))
+            let small = shown.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            guard let cg = context.createCGImage(small, from: small.extent) else { return }
+            frameHandler?(UIImage(cgImage: cg), !current.blurBackground || lastMask != nil)
         }
     }
 }
@@ -448,7 +442,7 @@ struct CapturedPhoto {
 
 final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     private let completion: (Result<CapturedPhoto, Error>) -> Void
-    private var photo: CapturedPhoto?
+    private var captured: CapturedPhoto?
     private var failure: Error?
 
     init(completion: @escaping (Result<CapturedPhoto, Error>) -> Void) {
@@ -459,16 +453,17 @@ final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
         if let error {
             failure = error
         } else if let data = photo.fileDataRepresentation() {
-            self.photo = CapturedPhoto(data: data, isRAW: photo.isRawPhoto)
+            captured = CapturedPhoto(data: data, isRAW: photo.isRawPhoto)
         }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput,
                      didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        if let photo {
-            completion(.success(photo))
+        if let captured {
+            completion(.success(captured))
         } else {
-            completion(.failure(error ?? failure ?? CameraError(message: "Fotoğraf alınamadı.")))
+            let reason: Error = error ?? failure ?? CameraError(message: "Fotoğraf alınamadı.")
+            completion(.failure(reason))
         }
     }
 }

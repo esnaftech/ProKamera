@@ -7,6 +7,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var showPro = false
     @State private var showReview = false
+    @State private var hasSubject = true
 
     var body: some View {
         ZStack {
@@ -15,9 +16,9 @@ struct ContentView: View {
                 permissionView
             } else {
                 VStack(spacing: 10) {
-                    topBar.zIndex(1)
+                    topBar
                     viewfinder
-                    if model.mode != .cinematic { lookStrip }
+                    lookStrip
                     modeBar
                     shutterBar
                 }
@@ -46,7 +47,7 @@ struct ContentView: View {
     // MARK: - Üst çubuk
 
     private var topBar: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 14) {
             if model.mode != .cinematic, model.info.hasFlash {
                 Button {
                     model.flash = model.flash == .off ? .auto : (model.flash == .auto ? .on : .off)
@@ -56,6 +57,8 @@ struct ContentView: View {
                         .foregroundStyle(model.flash == .off ? Color.white : Color.yellow)
                 }
             }
+            // Yeni sürümün yüklendiğini anlamak için.
+            Text("v2").font(.caption2).foregroundStyle(.secondary)
             Spacer()
             if let start = model.recordingStart {
                 Text(start, style: .timer)
@@ -65,14 +68,10 @@ struct ContentView: View {
                     .background(Color.red, in: Capsule())
                 Spacer()
             }
-            if model.mode == .photo {
-                if model.info.hasBayerRAW {
-                    chip("RAW", on: model.useRAW) { model.useRAW.toggle() }
-                    if model.useRAW {
-                        chip("+DNG", on: model.keepDNG) { model.keepDNG.toggle() }
-                    }
-                } else {
-                    Text("RAW yok").font(.caption).foregroundStyle(.secondary)
+            if model.mode == .photo, model.info.hasBayerRAW {
+                chip("RAW", on: model.useRAW) { model.useRAW.toggle() }
+                if model.useRAW {
+                    chip("+DNG", on: model.keepDNG) { model.keepDNG.toggle() }
                 }
             }
             chip("PRO", on: showPro) { showPro.toggle() }
@@ -97,15 +96,11 @@ struct ContentView: View {
     // MARK: - Vizör
 
     private var viewfinder: some View {
-        let scale = model.lens?.crop ?? 1
-        return Color.clear
-            .overlay {
-                CameraPreview(session: model.engine.session, scale: scale) { point, lock in
-                    model.focus(at: point, lock: lock)
-                }
-                .scaleEffect(scale)
-            }
-            .clipped()
+        CameraPreview(engine: model.engine,
+                      crop: model.lens?.crop ?? 1,
+                      resetKey: "\(model.mode.rawValue)-\(model.position.rawValue)-\(model.lens?.label ?? "")",
+                      onSubject: { hasSubject = $0 },
+                      onFocus: { point, lock in model.focus(at: point, lock: lock) })
             .overlay { if model.blink { Color.black } }
             .aspectRatio(model.mode == .cinematic ? 9.0 / 16.0 : 3.0 / 4.0, contentMode: .fit)
             .overlay(alignment: .top) { messageView }
@@ -113,28 +108,36 @@ struct ContentView: View {
             .frame(maxHeight: .infinity)
     }
 
-    @ViewBuilder private var messageView: some View {
-        if let message = model.message {
-            Text(message)
-                .font(.footnote)
-                .multilineTextAlignment(.center)
-                .padding(10)
-                .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
-                .padding(10)
+    private var messageView: some View {
+        VStack(spacing: 6) {
+            if let message = model.message {
+                Text(message)
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+                    .padding(10)
+                    .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
+                    .onTapGesture { model.dismissMessage() }
+            }
+            if model.blursBackground, !hasSubject {
+                Text("Özne aranıyor: bir kişiye ya da yakındaki nesneye doğrult")
+                    .font(.caption)
+                    .padding(8)
+                    .background(.black.opacity(0.6), in: Capsule())
+            }
         }
+        .padding(10)
     }
 
     private var viewfinderControls: some View {
         VStack(spacing: 8) {
             if showPro { proPanel }
-            if let range = model.info.apertureRange {
+            if model.blursBackground {
                 HStack {
                     Text(String(format: "f/%.1f", model.aperture))
                         .font(.caption.bold().monospacedDigit())
                         .frame(width: 48, alignment: .leading)
-                    Slider(value: $model.aperture, in: range)
+                    Slider(value: $model.aperture, in: 1.4...8)
                         .tint(.yellow)
-                        .disabled(model.isRecording)
                 }
                 .padding(.horizontal, 12)
                 .background(.black.opacity(0.45), in: Capsule())
@@ -166,28 +169,26 @@ struct ContentView: View {
                 Slider(value: $model.manual.ev, in: model.info.evRange)
                     .disabled(model.manual.manualExposure)
             }
-            if model.mode != .cinematic {
-                Toggle("Elle ISO / enstantane", isOn: $model.manual.manualExposure)
-                if model.manual.manualExposure {
-                    sliderRow("ISO", value: "\(Int(model.manual.iso))") {
-                        Slider(value: $model.manual.iso, in: model.info.isoRange)
-                    }
-                    sliderRow("Süre", value: "1/\(model.manual.shutterDenominator)") {
-                        Slider(value: $model.manual.shutterIndex,
-                               in: 0...Double(ManualSettings.shutterSpeeds.count - 1), step: 1)
-                    }
+            Toggle("Elle ISO / enstantane", isOn: $model.manual.manualExposure)
+            if model.manual.manualExposure {
+                sliderRow("ISO", value: "\(Int(model.manual.iso))") {
+                    Slider(value: $model.manual.iso, in: model.info.isoRange)
                 }
-                Toggle("Elle odak", isOn: $model.manual.manualFocus)
-                if model.manual.manualFocus {
-                    sliderRow("Odak", value: String(format: "%.2f", model.manual.focus)) {
-                        Slider(value: $model.manual.focus, in: 0...1)
-                    }
+                sliderRow("Süre", value: "1/\(model.manual.shutterDenominator)") {
+                    Slider(value: $model.manual.shutterIndex,
+                           in: 0...Double(ManualSettings.shutterSpeeds.count - 1), step: 1)
                 }
-                Toggle("Elle beyaz ayarı", isOn: $model.manual.manualWhiteBalance)
-                if model.manual.manualWhiteBalance {
-                    sliderRow("Kelvin", value: "\(Int(model.manual.kelvin))") {
-                        Slider(value: $model.manual.kelvin, in: 2500...8000)
-                    }
+            }
+            Toggle("Elle odak", isOn: $model.manual.manualFocus)
+            if model.manual.manualFocus {
+                sliderRow("Odak", value: String(format: "%.2f", model.manual.focus)) {
+                    Slider(value: $model.manual.focus, in: 0...1)
+                }
+            }
+            Toggle("Elle beyaz ayarı", isOn: $model.manual.manualWhiteBalance)
+            if model.manual.manualWhiteBalance {
+                sliderRow("Kelvin", value: "\(Int(model.manual.kelvin))") {
+                    Slider(value: $model.manual.kelvin, in: 2500...8000)
                 }
             }
         }

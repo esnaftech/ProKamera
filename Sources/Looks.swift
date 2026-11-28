@@ -21,20 +21,21 @@ enum Look: String, CaseIterable, Identifiable {
 
     var grain: Float {
         switch self {
-        case .lumix: return 0.10
-        case .compact: return 0.06
-        case .cinema: return 0.12
-        case .mono: return 0.16
+        case .lumix: return 0.16
+        case .compact: return 0.08
+        case .cinema: return 0.18
+        case .mono: return 0.24
         default: return 0
         }
     }
 
     var vignette: Float {
         switch self {
-        case .cinema: return 0.40
-        case .lumix, .mono: return 0.28
-        case .compact: return 0.18
-        default: return 0.10
+        case .cinema: return 0.70
+        case .lumix, .mono: return 0.50
+        case .compact: return 0.35
+        case .natural: return 0
+        default: return 0.20
         }
     }
 
@@ -44,40 +45,40 @@ enum Look: String, CaseIterable, Identifiable {
         var c = input
         switch self {
         case .natural:
-            c = sCurve(c, 0.12)
+            c = sCurve(c, 0.10)
         case .canon:
             // Sıcak, yumuşak ten tonları.
-            c = gamma(c, 0.96)
-            c = sCurve(c, 0.18)
-            c = saturate(c, 1.07)
-            c = tone(c, shadows: [0.006, -0.002, 0.000], highlights: [0.022, 0.004, -0.018])
+            c = gamma(c, 0.90)
+            c = sCurve(c, 0.30)
+            c = saturate(c, 1.18)
+            c = tone(c, shadows: [0.025, -0.008, -0.010], highlights: [0.080, 0.015, -0.070])
         case .nikon:
             // Nötr-serin, derin kontrast, canlı yeşil ve mavi.
-            c = sCurve(c, 0.30)
-            c = saturate(c, 1.10)
-            c = tone(c, shadows: [-0.006, 0.002, 0.010], highlights: [0.000, 0.004, -0.004])
+            c = sCurve(c, 0.55)
+            c = saturate(c, 1.25)
+            c = tone(c, shadows: [-0.045, 0.005, 0.065], highlights: [-0.025, 0.015, 0.020])
         case .lumix:
             // Soluk siyahlar, sakin renkler.
-            c = sCurve(c, 0.16)
-            c = saturate(c, 0.90)
-            c = lift(c, 0.035)
-            c = tone(c, shadows: [-0.010, 0.012, 0.004], highlights: [0.016, 0.006, -0.014])
+            c = sCurve(c, 0.20)
+            c = saturate(c, 0.72)
+            c = lift(c, 0.095)
+            c = tone(c, shadows: [-0.045, 0.045, 0.012], highlights: [0.055, 0.022, -0.060])
         case .compact:
             // Parlak, sıcak, hafif pembe kompakt makine havası.
-            c = gamma(c, 0.90)
-            c = sCurve(c, 0.20)
-            c = saturate(c, 1.04)
-            c = lift(c, 0.018)
-            c = tone(c, shadows: [0.010, -0.002, 0.006], highlights: [0.024, -0.002, -0.012])
+            c = gamma(c, 0.78)
+            c = sCurve(c, 0.35)
+            c = saturate(c, 1.12)
+            c = lift(c, 0.040)
+            c = tone(c, shadows: [0.035, -0.008, 0.028], highlights: [0.085, -0.012, -0.035])
         case .cinema:
             // Turkuaz gölgeler, turuncu ışıklar.
-            c = sCurve(c, 0.26)
+            c = sCurve(c, 0.45)
             c = saturate(c, 0.92)
-            c = lift(c, 0.020)
-            c = tone(c, shadows: [-0.040, 0.012, 0.042], highlights: [0.044, 0.010, -0.040])
+            c = lift(c, 0.025)
+            c = tone(c, shadows: [-0.130, 0.035, 0.135], highlights: [0.130, 0.030, -0.130])
         case .mono:
             let y = c.x * 0.30 + c.y * 0.60 + c.z * 0.10
-            c = sCurve(SIMD3<Float>(repeating: y), 0.40)
+            c = sCurve(SIMD3<Float>(repeating: y), 0.65)
         }
         return c.clamped(lowerBound: SIMD3<Float>(repeating: 0), upperBound: SIMD3<Float>(repeating: 1))
     }
@@ -115,8 +116,20 @@ enum Look: String, CaseIterable, Identifiable {
     // MARK: - Uygulama
 
     private static let cubeSize = 33
+    private static let cacheLock = NSLock()
+    private static var cache: [Look: Data] = [:]
 
+    /// Her karede yeniden hesaplanmasın diye tablo saklanır.
     private func cubeData() -> Data {
+        Self.cacheLock.lock()
+        defer { Self.cacheLock.unlock() }
+        if let data = Self.cache[self] { return data }
+        let data = makeCube()
+        Self.cache[self] = data
+        return data
+    }
+
+    private func makeCube() -> Data {
         let n = Self.cubeSize
         var values: [Float] = []
         values.reserveCapacity(n * n * n * 4)
@@ -142,7 +155,7 @@ enum Look: String, CaseIterable, Identifiable {
     }
 
     /// Vinyet ve film greni; kırpmadan sonra uygulanmalı.
-    func applyFinish(to image: CIImage) -> CIImage {
+    func applyFinish(to image: CIImage, grainShift: CGFloat = 0) -> CIImage {
         let extent = image.extent
         var result = image
 
@@ -160,7 +173,10 @@ enum Look: String, CaseIterable, Identifiable {
             // Gren boyutu çözünürlükle orantılı olsun.
             let scale = max(1, max(extent.width, extent.height) / 3000)
             let matrix = CIFilter.colorMatrix()
-            matrix.inputImage = noise.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            // Videoda gren her karede yer değiştirir.
+            matrix.inputImage = noise
+                .transformed(by: CGAffineTransform(translationX: grainShift, y: grainShift))
+                .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             let row = CIVector(x: CGFloat(grain), y: 0, z: 0, w: 0)
             matrix.rVector = row
             matrix.gVector = row

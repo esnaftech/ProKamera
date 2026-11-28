@@ -12,7 +12,9 @@ final class CameraModel: ObservableObject {
     @Published private(set) var mode: CaptureMode = .photo
     @Published private(set) var position: AVCaptureDevice.Position = .back
     @Published private(set) var lenses: [Lens] = []
-    @Published private(set) var lens: Lens?
+    @Published private(set) var lens: Lens? {
+        didSet { pushStyle() }
+    }
     @Published private(set) var info = CameraInfo()
     @Published private(set) var isReady = false
     @Published private(set) var recordingStart: Date?
@@ -23,23 +25,36 @@ final class CameraModel: ObservableObject {
     @Published private(set) var blink = false
 
     @Published var look: Look = Look(rawValue: UserDefaults.standard.string(forKey: "look") ?? "") ?? .natural {
-        didSet { UserDefaults.standard.set(look.rawValue, forKey: "look") }
+        didSet {
+            UserDefaults.standard.set(look.rawValue, forKey: "look")
+            pushStyle()
+        }
     }
-    @Published var useRAW: Bool = (UserDefaults.standard.object(forKey: "raw") as? Bool) ?? true {
-        didSet { UserDefaults.standard.set(useRAW, forKey: "raw") }
+    // RAW isteğe bağlı: varsayılan olarak Apple'ın yüksek çözünürlüklü çekimi kullanılır.
+    @Published var useRAW: Bool = UserDefaults.standard.bool(forKey: "useRAW2") {
+        didSet { UserDefaults.standard.set(useRAW, forKey: "useRAW2") }
     }
     @Published var keepDNG: Bool = UserDefaults.standard.bool(forKey: "dng") {
         didSet { UserDefaults.standard.set(keepDNG, forKey: "dng") }
     }
     @Published var flash: AVCaptureDevice.FlashMode = .off
-    @Published var aperture: Float = 2.2 {
-        didSet { if mode == .cinematic { engine.setAperture(aperture) } }
+    @Published var aperture: Float = 2.0 {
+        didSet { pushStyle() }
     }
     @Published var manual = ManualSettings() {
         didSet { if manual != oldValue { engine.apply(manual) } }
     }
 
     var isRecording: Bool { recordingStart != nil }
+    var blursBackground: Bool { mode != .photo }
+
+    private var style: Style {
+        Style(look: look, aperture: aperture, crop: lens?.crop ?? 1, blurBackground: blursBackground)
+    }
+
+    private func pushStyle() {
+        engine.setStyle(style)
+    }
 
     // MARK: - Yaşam döngüsü
 
@@ -90,13 +105,13 @@ final class CameraModel: ObservableObject {
 
     func select(lens newLens: Lens) {
         guard newLens != lens, !isRecording else { return }
-        let sameHardware = newLens.deviceType == lens?.deviceType && newLens.deviceZoom == lens?.deviceZoom
+        let sameHardware = newLens.deviceType == lens?.deviceType
         lens = newLens
         if !sameHardware { reconfigure() }
     }
 
     private func reloadLenses() {
-        lenses = CameraEngine.lenses(mode: mode, position: position)
+        lenses = CameraEngine.lenses(position: position, mode: mode)
         lens = lenses.first { $0.label == "1" } ?? lenses.first
         reconfigure()
     }
@@ -104,19 +119,21 @@ final class CameraModel: ObservableObject {
     private func reconfigure() {
         guard started, let lens else { return }
         isReady = false
+        message = nil
         generation += 1
         let current = generation
         manual = ManualSettings()
+        pushStyle()
         engine.configure(mode: mode, lens: lens, position: position) { result in
             DispatchQueue.main.async {
                 guard current == self.generation else { return }
                 switch result {
                 case .success(let info):
                     self.info = info
-                    self.aperture = info.aperture
                     self.isReady = true
                 case .failure(let error):
-                    self.show(error.localizedDescription)
+                    // Kurulum hatası ekranda kalır: ne olduğu görülebilsin.
+                    self.message = "Hata: \(error.localizedDescription)"
                 }
             }
         }
@@ -124,6 +141,10 @@ final class CameraModel: ObservableObject {
 
     func focus(at point: CGPoint, lock: Bool) {
         engine.focus(at: point, lock: lock, manual: manual)
+    }
+
+    func dismissMessage() {
+        message = nil
     }
 
     // MARK: - Deklanşör
@@ -139,13 +160,12 @@ final class CameraModel: ObservableObject {
 
     private func takePhoto() {
         // Bellek taşmasın diye aynı anda en fazla 3 fotoğraf işlenir.
-        guard pending < 3, let lens else { return }
+        guard pending < 3 else { return }
         pending += 1
         blink = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { self.blink = false }
 
-        let options = ProcessingOptions(look: look, crop: lens.crop, portrait: mode == .portrait,
-                                        aperture: aperture, keepDNG: keepDNG)
+        let options = ProcessingOptions(style: style, keepDNG: keepDNG)
         engine.capturePhoto(preferRAW: useRAW, flash: flash) { result in
             switch result {
             case .failure(let error):
@@ -164,7 +184,7 @@ final class CameraModel: ObservableObject {
                 self.lastPhoto = processed.preview
                 if let note = processed.note { self.show(note) }
             case .failure(let error):
-                self.show(error.localizedDescription)
+                self.message = "Hata: \(error.localizedDescription)"
             }
         }
     }
@@ -175,20 +195,22 @@ final class CameraModel: ObservableObject {
             return
         }
         recordingStart = Date()
-        engine.startRecording { url, error in
-            if let error {
-                DispatchQueue.main.async {
-                    self.recordingStart = nil
-                    self.show(error.localizedDescription)
-                }
-                return
-            }
-            Library.saveVideo(url) { saveError in
-                DispatchQueue.main.async {
-                    self.show(saveError?.localizedDescription ?? "Video Fotoğraflar'a kaydedildi.")
-                }
-            }
+        engine.startRecording { result in
             DispatchQueue.main.async { self.recordingStart = nil }
+            switch result {
+            case .failure(let error):
+                DispatchQueue.main.async { self.message = "Hata: \(error.localizedDescription)" }
+            case .success(let url):
+                Library.saveVideo(url) { error in
+                    DispatchQueue.main.async {
+                        if let error {
+                            self.message = "Hata: \(error.localizedDescription)"
+                        } else {
+                            self.show("Video Fotoğraflar'a kaydedildi.")
+                        }
+                    }
+                }
+            }
         }
     }
 
