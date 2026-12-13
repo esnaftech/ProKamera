@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var panel: Panel?
     @State private var showReview = false
     @State private var hasSubject = true
+    @State private var showStudio = false
 
     var body: some View {
         ZStack {
@@ -253,8 +254,23 @@ struct ContentView: View {
                     }
                     .disabled(model.isRecording)
                 }
+                Button {
+                    model.deactivate()
+                    showStudio = true
+                } label: {
+                    VStack(spacing: 5) {
+                        Image(systemName: "square.stack.3d.up.fill").font(.title3).frame(height: 24)
+                        Text("Stüdyo").font(.caption2.bold())
+                    }
+                    .foregroundStyle(Color.yellow)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                }
+                .disabled(model.isRecording)
             }
             .padding(.horizontal, 8)
+            .fullScreenCover(isPresented: $showStudio, onDismiss: { model.activate() }) {
+                StudioHomeView()
+            }
 
             HStack(spacing: 34) {
                 ForEach(CaptureMode.allCases) { mode in

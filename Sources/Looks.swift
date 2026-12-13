@@ -7,6 +7,7 @@ enum Look: String, CaseIterable, Identifiable {
     case natural, canon, nikon, lumix, compact, cinema
     case kodak, fuji, vintage, golden, night, pastel, bleach
     case mono, noir
+    case sony, leica, classicChrome, velvia, portra, cinestill, ricoh, hasselblad, polaroid
     var id: String { rawValue }
 
     var title: String {
@@ -26,6 +27,15 @@ enum Look: String, CaseIterable, Identifiable {
         case .bleach: return "Soluk aksiyon"
         case .mono: return "S/B"
         case .noir: return "Kara film"
+        case .sony: return "Sony α"
+        case .leica: return "Leica tarzı"
+        case .classicChrome: return "Klasik Krom"
+        case .velvia: return "Velvia"
+        case .portra: return "Portra 400"
+        case .cinestill: return "CineStill"
+        case .ricoh: return "Ricoh GR"
+        case .hasselblad: return "Hasselblad"
+        case .polaroid: return "Polaroid"
         }
     }
 
@@ -38,6 +48,11 @@ enum Look: String, CaseIterable, Identifiable {
         case .kodak: return 0.14
         case .vintage: return 0.26
         case .noir: return 0.30
+        case .portra: return 0.12
+        case .cinestill: return 0.18
+        case .polaroid: return 0.10
+        case .ricoh: return 0.10
+        case .classicChrome: return 0.06
         default: return 0
         }
     }
@@ -48,7 +63,9 @@ enum Look: String, CaseIterable, Identifiable {
         case .lumix, .mono: return 0.50
         case .vintage, .noir: return 0.90
         case .compact: return 0.35
-        case .natural: return 0
+        case .leica: return 0.60
+        case .ricoh, .polaroid: return 0.45
+        case .natural, .hasselblad, .sony: return 0
         default: return 0.20
         }
     }
@@ -132,6 +149,59 @@ enum Look: String, CaseIterable, Identifiable {
             let y = c.x * 0.45 + c.y * 0.50 + c.z * 0.05
             c = gamma(SIMD3<Float>(repeating: y), 1.20)
             c = sCurve(sCurve(c, 0.80), 0.40)
+        case .sony:
+            // Nötr-serin, temiz ve keskin.
+            c = sCurve(c, 0.40)
+            c = saturate(c, 1.10)
+            c = tone(c, shadows: [-0.020, 0.020, 0.030], highlights: [-0.010, 0.015, 0.000])
+        case .leica:
+            // Derin siyahlar, zengin ve sıcak orta tonlar.
+            c = gamma(c, 1.05)
+            c = sCurve(c, 0.60)
+            c = saturate(c, 1.12)
+            c = tone(c, shadows: [0.010, -0.010, 0.030], highlights: [0.060, 0.030, -0.040])
+        case .classicChrome:
+            // Kısık renkler, sert kontrast, serin gölgeler.
+            c = sCurve(c, 0.55)
+            c = saturate(c, 0.70)
+            c = lift(c, 0.030)
+            c = tone(c, shadows: [-0.050, 0.020, 0.060], highlights: [0.060, 0.030, -0.030])
+        case .velvia:
+            // Çok doygun slayt filmi.
+            c = sCurve(c, 0.55)
+            c = saturate(c, 1.45)
+            c = tone(c, shadows: [-0.020, 0.000, 0.050], highlights: [0.030, 0.020, -0.020])
+        case .portra:
+            // Sıcak ten, yumuşak geçiş, hafif soluk siyah.
+            c = gamma(c, 0.92)
+            c = sCurve(c, 0.20)
+            c = saturate(c, 0.95)
+            c = lift(c, 0.050)
+            c = tone(c, shadows: [0.000, 0.015, 0.030], highlights: [0.080, 0.040, -0.050])
+        case .cinestill:
+            // Tungsten filmi: serin genel ton, kırmızımsı ışıklar.
+            c = sCurve(c, 0.45)
+            c = saturate(c, 1.05)
+            c = lift(c, 0.030)
+            c = tone(c, shadows: [-0.080, 0.000, 0.120], highlights: [0.100, -0.010, -0.020])
+        case .ricoh:
+            // Sert, vurucu "pozitif film".
+            c = sCurve(c, 0.70)
+            c = saturate(c, 1.20)
+            c = tone(c, shadows: [0.020, -0.020, 0.040], highlights: [0.050, -0.010, 0.000])
+        case .hasselblad:
+            // Düz, pürüzsüz ve doğal ton geçişleri.
+            c = gamma(c, 0.97)
+            c = sCurve(c, 0.18)
+            c = saturate(c, 1.04)
+            c = tone(c, shadows: [0.000, 0.000, 0.010], highlights: [0.030, 0.015, -0.020])
+        case .polaroid:
+            // Soluk, yeşilimsi gölgeler, sıcak ışıklar.
+            c = gamma(c, 0.88)
+            c = sCurve(c, 0.15)
+            c = saturate(c, 0.75)
+            c = lift(c, 0.110)
+            c = tone(c, shadows: [-0.020, 0.040, 0.030], highlights: [0.080, 0.040, -0.060])
         }
         return c.clamped(lowerBound: SIMD3<Float>(repeating: 0), upperBound: SIMD3<Float>(repeating: 1))
     }
